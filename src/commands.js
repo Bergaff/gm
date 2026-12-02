@@ -426,8 +426,7 @@ function enforcePrompt(prompt, safetyMode = "standard") {
     `Create exactly this scene: ${base}. ` +
     "The main subject, action, objects and mood from the user's prompt are mandatory. " +
     "Turn abstract traits like wealth, status or mood into concrete visual cues: clothing, setting, objects, posture and expression. " +
-    "If style words conflict with the scene, the scene wins. " +
-    "Do not substitute a generic sunrise, coffee cup, landscape, or unrelated random objects. " +
+    "Stay faithful to the requested scene. " +
     "No readable text, no watermark" + (safetyMode === "standard" ? ", safe for work." : ".")
   );
 }
