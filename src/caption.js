@@ -755,7 +755,7 @@ function transliterateRu(text) {
   return String(text || "").toLowerCase().replace(/[а-яё]/g, (ch) => map[ch] ?? ch);
 }
 
-function emergencyTranslatePrompt(original) {
+function emergencyTranslatePrompt(original, safetyMode = "standard") {
   const words = String(original || "").toLowerCase().match(/[a-zа-яё0-9-]+/giu) || [];
   const translated = [];
   for (const word of words) {
@@ -769,7 +769,7 @@ function emergencyTranslatePrompt(original) {
   const translit = transliterateRu(original).replace(/[^a-z0-9, .'-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
 
   return [
-    "safe for work good morning image",
+    safetyMode === "standard" ? "safe for work good morning image" : "good morning image",
     core || "funny cozy workday morning scene",
     translit ? `visual idea transliterated: ${translit}` : "",
     "simple focused composition, no readable text, no watermark, no logo",
@@ -792,6 +792,31 @@ function cacheKeyFor(text) {
   return `tr:${(h >>> 0).toString(36)}:${str.length}`;
 }
 
+// Выделенная переводческая модель Cloudflare, а не чат-LLM: m2m100 просто
+// переводит текст и не «спотыкается» о резкие/политические/неудобные темы,
+// из-за которых чат-модель в /test иногда возвращала отказ или кириллицу,
+// а промпт уходил в генератор транслитом («visual idea transliterated: ...»)
+// и превращался в случайного человека за монитором.
+async function translateViaCfDedicated(env, original) {
+  if (!env?.AI) return "";
+  try {
+    const out = await env.AI.run("@cf/meta/m2m100-1.2b", {
+      text: original,
+      source_lang: "ru",
+      target_lang: "en",
+    });
+    const t = String(out?.translated_text || out?.result?.translated_text || out?.response || "")
+      .trim().replace(/^["«„']+|["»“']+$/g, "");
+    if (t && !needsTranslation(t)) {
+      await addUsage(env, estimateTextNeurons(original.length, t.length), "text").catch(() => null);
+      return t;
+    }
+  } catch {
+    // не вышло — вызывающий код уйдёт в следующий fallback
+  }
+  return "";
+}
+
 /**
  * Переводит промпт на английский, если в нём есть кириллица.
  * Английский текст возвращается как есть — без единого запроса.
@@ -800,13 +825,14 @@ function cacheKeyFor(text) {
  * При любой ошибке возвращает исходный текст: генерация не должна падать
  * из-за проблем с переводом.
  */
-export async function translatePrompt(prompt, env) {
+export async function translatePrompt(prompt, env, options = {}) {
   const original = String(prompt || "").trim();
+  const safetyMode = ["soft", "off"].includes(options.safetyMode) ? options.safetyMode : "standard";
 
   if (original.length < 3) return { text: original, translated: false };
   if (!needsTranslation(original)) return { text: original, translated: false };
 
-  const key = cacheKeyFor(original);
+  const key = cacheKeyFor(`${safetyMode}:${original}`);
 
   // 1. Готовый перевод из кэша — мгновенно, без запроса к API
   try {
@@ -845,7 +871,7 @@ export async function translatePrompt(prompt, env) {
 
   if (preferCf || !keys.length) {
     if (!env.AI) {
-      const emergency = emergencyTranslatePrompt(original);
+      const emergency = emergencyTranslatePrompt(original, safetyMode);
       return { text: emergency, translated: true, cached: false, provider: "local", fallback: true, error: "нет ключа для перевода" };
     }
     try {// молча возвращаем оригинал ниже
@@ -866,7 +892,14 @@ export async function translatePrompt(prompt, env) {
       // не вышло — если есть внешние ключи, пробуем их ниже
     }
     if (!keys.length) {
-      const emergency = emergencyTranslatePrompt(original);
+      // Чат-модель не перевела (отказ/молчание) — пробуем выделенный
+      // переводчик m2m100 до того, как уйти в транслит.
+      const dedicated = await translateViaCfDedicated(env, original);
+      if (dedicated) {
+        try { await env.BOT_KV.put(key, dedicated, { expirationTtl: 90 * 24 * 60 * 60 }); } catch {}
+        return { text: dedicated, translated: true, cached: false, provider: "cf-m2m" };
+      }
+      const emergency = emergencyTranslatePrompt(original, safetyMode);
       return { text: emergency, translated: true, cached: false, provider: "local", fallback: true, error: "Workers AI не перевёл" };
     }
   }
@@ -946,10 +979,17 @@ export async function translatePrompt(prompt, env) {
     }
   }
 
+  // Все LLM-переводчики не справились — ещё одна попытка выделенным m2m100.
+  const dedicated = await translateViaCfDedicated(env, original);
+  if (dedicated) {
+    try { await env.BOT_KV.put(key, dedicated, { expirationTtl: 90 * 24 * 60 * 60 }); } catch {}
+    return { text: dedicated, translated: true, cached: false, provider: "cf-m2m" };
+  }
+
   // Последний локальный fallback без внешних API. Он не идеален, но гарантирует,
   // что русский промпт не заблокирует генерацию полностью: генератор получит
   // английское безопасное описание вместо сырой кириллицы.
-  const emergency = emergencyTranslatePrompt(original);
+  const emergency = emergencyTranslatePrompt(original, safetyMode);
   if (emergency && !needsTranslation(emergency)) {
     try { await env.BOT_KV.put(key, emergency, { expirationTtl: 24 * 60 * 60 }); } catch {}
     return { text: emergency, translated: true, cached: false, provider: "local", fallback: true, error: lastError };

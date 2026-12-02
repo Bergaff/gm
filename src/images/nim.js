@@ -219,11 +219,14 @@ export function getDeepInfraProviders(env) {
     unitCostUsd: 0.005,
     timeoutMs: 30000,
     url: "https://api.deepinfra.com/v1/openai/images/generations",
-    build: (prompt) => ({
+    build: (prompt, seed, negative, opts = {}) => ({
       model: "PrunaAI/p-image",
       prompt,
       size: `${size}x${size}`,
       n: 1,
+      // Режим «цензура отключена у бота»: просим модель выключить её
+      // собственный checker. В остальных режимах поле не шлём вовсе.
+      ...(opts.safetyMode === "off" ? { disable_safety_checker: true } : {}),
     }),
   }];
 }
@@ -292,7 +295,7 @@ export function hordeProvider() {
     title: "AI Horde SDXL (бесплатно, медленно)",
     horde: true,
     timeoutMs: 115000,
-    build: (prompt, seed) => ({
+    build: (prompt, seed, negative, opts = {}) => ({
       prompt,
       params: {
         n: 1,
@@ -304,8 +307,8 @@ export function hordeProvider() {
         seed: String(seed),
       },
       models: ["AlbedoBase XL (SDXL)"],
-      nsfw: false,
-      censor_nsfw: true,
+      nsfw: opts.safetyMode === "off",
+      censor_nsfw: opts.safetyMode === "standard",
       r2: true,
     }),
   };
@@ -326,9 +329,9 @@ export function pollinationsProvider() {
     id: "pollinations",
     title: "Pollinations FLUX (бесплатно, без ключа)",
     pollinations: true,
-    build: (prompt, seed) =>
+    build: (prompt, seed, negative, opts = {}) =>
       `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
-      `?model=flux&width=1024&height=1024&seed=${seed}&nologo=true&safe=true`,
+      `?model=flux&width=1024&height=1024&seed=${seed}&nologo=true&safe=${opts.safetyMode === "standard"}`,
   };
 }
 
@@ -842,7 +845,7 @@ export function base64ToBytes(base64) {
   return bytes;
 }
 
-async function callProvider(provider, prompt, env, apiKey, negative = "", timeoutMs = TIMEOUT_MS) {
+async function callProvider(provider, prompt, env, apiKey, negative = "", timeoutMs = TIMEOUT_MS, safetyMode = "standard") {
   const fetchTimeout = Math.max(1000, Math.min(TIMEOUT_MS, Number(timeoutMs) || TIMEOUT_MS));
   const seed = Math.floor(Math.random() * 2 ** 31);
   const started = Date.now();
@@ -1002,7 +1005,7 @@ async function callProvider(provider, prompt, env, apiKey, negative = "", timeou
     const submit = await fetch("https://stablehorde.net/api/v2/generate/async", {
       method: "POST",
       headers,
-      body: JSON.stringify(provider.build(prompt, seed)),
+      body: JSON.stringify(provider.build(prompt, seed, negative, { safetyMode })),
       signal: AbortSignal.timeout(20000),
     }).catch((e) => ({ ok: false, status: 0, hordeError: e }));
 
@@ -1051,7 +1054,7 @@ async function callProvider(provider, prompt, env, apiKey, negative = "", timeou
 
   // Pollinations Classic API — простой GET, тело ответа = сама картинка.
   if (provider.pollinations) {
-    const doFetch = () => fetch(provider.build(prompt, seed), {
+    const doFetch = () => fetch(provider.build(prompt, seed, negative, { safetyMode }), {
       signal: AbortSignal.timeout(fetchTimeout),
     }).catch((e) => ({ ok: false, status: 0, pollinationsError: e }));
     let response = await doFetch();
@@ -1149,7 +1152,7 @@ async function callProvider(provider, prompt, env, apiKey, negative = "", timeou
   const response = await fetch(provider.url, {
     method: "POST",
     headers,
-    body: JSON.stringify(provider.build(prompt, seed)),
+    body: JSON.stringify(provider.build(prompt, seed, negative, { safetyMode })),
     signal: AbortSignal.timeout(fetchTimeout),
   });
 
@@ -1353,7 +1356,9 @@ export async function generateImage(prompt, env, options = {}) {
     attemptTimeoutMs = 0,
     usage = "",
     paidUnlimited = false,
+    safetyMode = "standard",
   } = options;
+  const safetyModeNorm = ["soft", "off"].includes(safetyMode) ? safetyMode : "standard";
 
   // Платные провайдеры в тестовом контексте (команда /test и диагностика
   // /nim_health) ограничены дневным лимитом. Утренняя рассылка передаёт
@@ -1505,7 +1510,7 @@ export async function generateImage(prompt, env, options = {}) {
     let result;
 
     try {
-      result = await callProvider(provider, prompt, env, keys[keyIndex] || null, negative, attemptTimeoutFor(provider, attemptTimeoutMs, remainingMs()));
+      result = await callProvider(provider, prompt, env, keys[keyIndex] || null, negative, attemptTimeoutFor(provider, attemptTimeoutMs, remainingMs()), safetyModeNorm);
 
 
       // Ключ упёрся в лимит или протух — пробуем следующий на этой же модели.
@@ -1514,7 +1519,7 @@ export async function generateImage(prompt, env, options = {}) {
         const nextIndex = (keyIndex + 1) % keys.length;
         if (nextIndex !== keyIndex) {
           keyIndex = nextIndex;
-          result = await callProvider(provider, prompt, env, keys[keyIndex], negative, attemptTimeoutFor(provider, attemptTimeoutMs, remainingMs()));
+          result = await callProvider(provider, prompt, env, keys[keyIndex], negative, attemptTimeoutFor(provider, attemptTimeoutMs, remainingMs()), safetyModeNorm);
         }
       }
     } catch (error) {

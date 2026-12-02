@@ -381,6 +381,7 @@ export function morningTestReport(result) {
           ? ` <i>(вместо «${escapeHtml(STYLES[result.styleRequested]?.title || result.styleRequested)}» — промпт просит рисунок)</i>`
           : "")
       : null,
+    result.safetyMode ? `Цензура: <b>${escapeHtml(safetyModeLabel(result.safetyMode))}</b>` : null,
     `Подпись: ${result.captionSource === "llm" ? "🤖 сгенерирована" : result.captionSource === "example" ? "📚 из примеров" : "📄 шаблон"}`,
     result.captionModel ? `Модель текста: <b>${escapeHtml(result.captionModel)}</b>` : null,
     result.captionError
@@ -413,23 +414,30 @@ export function morningTestReport(result) {
   return (result.status === "ok" ? "✅ " : "⚠️ ") + report;
 }
 
-function enforcePrompt(prompt) {
+function enforcePrompt(prompt, safetyMode = "standard") {
   const base = String(prompt || "").trim();
   if (!base) return base;
 
   // Некоторые image-модели на коротких запросах уходят в «рандом».
   // Жёстко фиксируем главный объект/действие, но не меняем смысл запроса.
+  // Абстракции («хорошая зарплата», «успешный») просим показать через
+  // видимые признаки, иначе модель рисует случайного человека за ноутбуком.
   return (
     `Create exactly this scene: ${base}. ` +
     "The main subject, action, objects and mood from the user's prompt are mandatory. " +
+    "Turn abstract traits like wealth, status or mood into concrete visual cues: clothing, setting, objects, posture and expression. " +
     "If style words conflict with the scene, the scene wins. " +
     "Do not substitute a generic sunrise, coffee cup, landscape, or unrelated random objects. " +
-    "No readable text, no watermark, safe for work."
+    "No readable text, no watermark" + (safetyMode === "standard" ? ", safe for work." : ".")
   );
 }
 
-function addSafetyNegative(negative) {
-  const extra = "nsfw, nude, naked, erotic, porn, hentai, gore, watermark, logo, text";
+function addSafetyNegative(negative, safetyMode = "standard") {
+  const extra = safetyMode === "off"
+    ? "watermark, logo, text"
+    : safetyMode === "soft"
+      ? "explicit nudity, porn, gore, watermark, logo, text"
+      : "nsfw, nude, naked, erotic, porn, hentai, gore, watermark, logo, text";
   return [negative, extra].filter(Boolean).join(", ");
 }
 
@@ -474,6 +482,7 @@ export async function sendMorning(chatId, settings, env, options = {}) {
   // Владелец бота (ADMIN_IDS) тестирует платную генерацию без дневного
   // лимита; остальным в /test доступно не более 3 платных вызовов в день.
   const paidUnlimited = Boolean(test && isAdmin(requesterId));
+  const safetyMode = safetyModeOf(settings);
 
   const now = withChatHoliday(localParts(settings.timezone), settings);
   const birthdaysToday = birthdayPeople(settings, now.date);
@@ -579,7 +588,7 @@ export async function sendMorning(chatId, settings, env, options = {}) {
   let promptError = null;
 
   if (useNim && needsTranslation(rawPrompt)) {
-    const tr = await translatePrompt(rawPrompt, textEnv);
+    const tr = await translatePrompt(rawPrompt, textEnv, { safetyMode });
     activePrompt = tr.text;
     promptTranslated = tr.translated;
 
@@ -600,10 +609,10 @@ export async function sendMorning(chatId, settings, env, options = {}) {
     // resolveStyle не даст «Фотореализм» поверх промпта «аниме тян»:
     // такой набор приказов модель отрабатывает мылом.
     styleUsed = resolveStyle(activePrompt, settings.imageStyle);
-    negative = addSafetyNegative(negativeFor(settings.imageStyle, activePrompt));
+    negative = addSafetyNegative(negativeFor(settings.imageStyle, activePrompt), safetyMode);
     const withStyle = applyStyle(activePrompt, settings.imageStyle);
     styleApplied = withStyle !== activePrompt;
-    activePrompt = enforcePrompt(withStyle);
+    activePrompt = enforcePrompt(withStyle, safetyMode);
   }
 
   if (useNim) {
@@ -620,6 +629,7 @@ export async function sendMorning(chatId, settings, env, options = {}) {
         attemptTimeoutMs: test ? 12000 : 20000,
         usage: test ? "test" : "morning",
         paidUnlimited,
+        safetyMode,
       });
       attempts = result.attempts || [];
       if (result.ok) image = result;
@@ -647,7 +657,7 @@ export async function sendMorning(chatId, settings, env, options = {}) {
     let fallbackPromptError = null;
 
     if (needsTranslation(rawPrompt)) {
-      const tr = await translatePrompt(rawPrompt, textEnv);
+      const tr = await translatePrompt(rawPrompt, textEnv, { safetyMode });
       fallbackPrompt = tr.text;
       if (!tr.translated) fallbackPromptError = tr.error || "русский промпт не удалось перевести";
     }
@@ -657,8 +667,8 @@ export async function sendMorning(chatId, settings, env, options = {}) {
       return null;
     }
 
-    fallbackNegative = addSafetyNegative(negativeFor(settings.imageStyle, fallbackPrompt));
-    fallbackPrompt = enforcePrompt(applyStyle(fallbackPrompt, settings.imageStyle));
+    fallbackNegative = addSafetyNegative(negativeFor(settings.imageStyle, fallbackPrompt), safetyMode);
+    fallbackPrompt = enforcePrompt(applyStyle(fallbackPrompt, settings.imageStyle), safetyMode);
     const result = await generateImage(fallbackPrompt, env, {
       preferred: settings.nimModel,
       chatId,
@@ -667,6 +677,7 @@ export async function sendMorning(chatId, settings, env, options = {}) {
         attemptTimeoutMs: test ? 12000 : 20000,
         usage: test ? "test" : "morning",
         paidUnlimited,
+        safetyMode,
     });
     attempts = attempts.concat(result.attempts || []);
     if (result.ok) {
@@ -716,14 +727,14 @@ export async function sendMorning(chatId, settings, env, options = {}) {
       let fallbackPromptError = null;
 
       if (needsTranslation(rawPrompt)) {
-        const tr = await translatePrompt(rawPrompt, textEnv);
+        const tr = await translatePrompt(rawPrompt, textEnv, { safetyMode });
         fallbackPrompt = tr.text;
         if (!tr.translated) fallbackPromptError = tr.error || "русский промпт не удалось перевести";
       }
 
       if (!fallbackPromptError) {
-        fallbackNegative = addSafetyNegative(negativeFor(settings.imageStyle, fallbackPrompt));
-        fallbackPrompt = enforcePrompt(applyStyle(fallbackPrompt, settings.imageStyle));
+        fallbackNegative = addSafetyNegative(negativeFor(settings.imageStyle, fallbackPrompt), safetyMode);
+        fallbackPrompt = enforcePrompt(applyStyle(fallbackPrompt, settings.imageStyle), safetyMode);
         const result = await generateImage(fallbackPrompt, env, {
           preferred: settings.nimModel,
           chatId,
@@ -732,6 +743,7 @@ export async function sendMorning(chatId, settings, env, options = {}) {
         attemptTimeoutMs: test ? 12000 : 20000,
         usage: test ? "test" : "morning",
         paidUnlimited,
+        safetyMode,
         });
         attempts = attempts.concat(result.attempts || []);
         if (result.ok) {
@@ -855,6 +867,7 @@ export async function sendMorning(chatId, settings, env, options = {}) {
     styleApplied,
     styleId: styleUsed,
     styleRequested: settings.imageStyle,
+    safetyMode,
     negative,
     attempts,
     caption: text,
@@ -993,7 +1006,7 @@ const KNOWN_COMMANDS = new Set([
   "/set_source", "/set_gdrive", "/refresh_gdrive", "/set_search",
   "/searches", "/add_search", "/del_search",
   "/prompts", "/set_prompt", "/add_prompt", "/del_prompt", "/edit_prompt",
-  "/models", "/set_model", "/set_text_provider", "/set_timezone", "/style", "/caption_style",
+  "/models", "/set_model", "/set_text_provider", "/set_timezone", "/style", "/safety", "/caption_style",
   "/birthday", "/birthdays", "/birthday_remove", "/birthday_wish", "/birthdays_all",
   "/holiday", "/holidays", "/holiday_remove",
   "/roulette", "/roulette_add", "/roulette_join", "/roulette_remove",
@@ -1049,6 +1062,60 @@ const PENDING_PROMPTS = {
     "<code>пов\nповов</code>" + waitHint(),
 };
 
+// ── Цензура генерации: настройка КАЖДОГО чата ─────────────────────────
+// standard — как было: бот дописывает safe-for-work и строгий negative.
+// soft — бот не дописывает safe-for-work и смягчает negative.
+// off — бот не цензурит промпт со своей стороны и просит провайдеров
+// выключить их checker, где это поддерживается (DeepInfra/Pollinations).
+// ВАЖНО: собственные фильтры моделей и правила Telegram этим не
+// отключаются — «off» означает «не режем мы», а не «разрешено всё».
+export const SAFETY_MODES = {
+  standard: { title: "Обычная", hint: "бот дописывает safe-for-work, строгий negative, фильтры провайдеров включены" },
+  soft: { title: "Мягкая", hint: "без safe-for-work от бота, negative мягче, фильтры провайдеров ещё работают" },
+  off: { title: "Отключена у бота", hint: "бот промпт не режет и просит провайдера выключить checker; фильтры самих моделей всё равно могут отказать" },
+};
+
+export function safetyModeOf(settings) {
+  const mode = String(settings?.safetyMode || "standard");
+  return SAFETY_MODES[mode] ? mode : "standard";
+}
+
+export function safetyModeLabel(settingsOrMode) {
+  const mode = typeof settingsOrMode === "string" ? safetyModeOf({ safetyMode: settingsOrMode }) : safetyModeOf(settingsOrMode);
+  return SAFETY_MODES[mode].title;
+}
+
+export function safetyText(settings) {
+  const current = safetyModeOf(settings);
+  const lines = [
+    "🛡 <b>Цензура картинок в этом чате</b>",
+    "",
+    `Сейчас: <b>${SAFETY_MODES[current].title}</b>`,
+    "",
+  ];
+  for (const [id, mode] of Object.entries(SAFETY_MODES)) {
+    lines.push(`${id === current ? "✅ " : ""}<b>${mode.title}</b> — ${mode.hint}`);
+  }
+  lines.push(
+    "",
+    "<i>Настройка своя у каждого чата. «Отключена» убирает только цензуру со стороны бота: фильтры DeepInfra/Cloudflare/Telegram всё равно могут не пропустить откровенный или жестокий запрос.</i>",
+  );
+  return lines.join("\n");
+}
+
+export function safetyKeyboard(current) {
+  const mode = SAFETY_MODES[current] ? current : "standard";
+  const mark = (v) => (v === mode ? "✅ " : "");
+  return {
+    inline_keyboard: [
+      [{ text: `${mark("standard")}Обычная`, callback_data: "s|safety|standard" }],
+      [{ text: `${mark("soft")}Мягкая`, callback_data: "s|safety|soft" }],
+      [{ text: `${mark("off")}Отключена у бота`, callback_data: "s|safety|off" }],
+      [{ text: "◀️ Назад в меню", callback_data: "nav|menu" }],
+    ],
+  };
+}
+
 export function sourceKeyboard(current) {
   const mark = (v) => (v === current ? "✅ " : "");
   return {
@@ -1083,9 +1150,10 @@ export function menuKeyboard(settings = null) {
       [
         { text: "✍️ Характеристики", callback_data: "nav|caption_style" },
         { text: "⚙️ Настройки", callback_data: "nav|settings" },
-        { text: "🎰 Рулетка", callback_data: "nav|roulette" },
       ],
       [
+        { text: "🛡 Цензура", callback_data: "nav|safety" },
+        { text: "🎰 Рулетка", callback_data: "nav|roulette" },
         { text: "♻️ Перезапуск чата", callback_data: "s|restart_chat|1" },
       ],
       [
@@ -1848,6 +1916,23 @@ export async function handleCommand(message, env, options = {}) {
       }
       await patchSettings(chatId, { imageStyle: value }, env);
       await sendMessage(chatId, `✅ Стиль: <b>${getStyle(value).title}</b>`, env);
+      return;
+    }
+
+    case "/safety": {
+      const s = await getSettings(chatId, env);
+      if (!value) {
+        await sendMessage(chatId, safetyText(s), env, {
+          reply_markup: safetyKeyboard(safetyModeOf(s)),
+        });
+        return;
+      }
+      if (!SAFETY_MODES[value]) {
+        await sendMessage(chatId, "Использование: <code>/safety standard|soft|off</code> или кнопки в /menu → Цензура.", env);
+        return;
+      }
+      const next = await patchSettings(chatId, { safetyMode: value }, env);
+      await sendMessage(chatId, `✅ Цензура картинок: <b>${safetyModeLabel(next)}</b>`, env);
       return;
     }
 
@@ -2829,6 +2914,7 @@ function helpText(role) {
     "<b>Модели и расписание</b>",
     "/models — выбор модели (кнопки)",
     "/style — стиль картинок (кнопки)",
+    "/safety — цензура картинок в этом чате (кнопки)",
     "/set_timezone Europe/Moscow",
     "/set_weekday_time 09:00 или 09:00-09:40",
     "/set_weekend_time 10:30",
@@ -2929,6 +3015,7 @@ function settingsText(s, chatId, role) {
     `Запасной источник для поиска: <b>${fallback}</b>`,
     `Модель генерации: <b>${s.nimModel}</b>`,
     `Стиль картинки: <b>${getStyle(s.imageStyle).title}</b>`,
+    `Цензура картинок: <b>${safetyModeLabel(s)}</b>`,
     "",
     "<b>Промпты генерации</b>",
     `Будни: <b>${wd || "—"}</b>`,

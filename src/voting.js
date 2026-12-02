@@ -11,6 +11,9 @@ import {
   deletePrompt,
   editPrompt,
   settingsTextPublic,
+  safetyText,
+  safetyKeyboard,
+  safetyModeOf,
   changeText,
   changeKeyboard,
   changeModelsKeyboard,
@@ -442,6 +445,8 @@ export async function handleCallback(query, env) {
       );
     } else if (screen === "roulette") {
       await editMessage(chatId, mid, rouletteHomeText(s), env, rouletteKeyboard());
+    } else if (screen === "safety") {
+      await editMessage(chatId, mid, safetyText(s), env, safetyKeyboard(safetyModeOf(s)));
     } else if (screen === "settings") {
       await editMessage(chatId, mid, settingsTextPublic(s, chatId, role), env, {
         inline_keyboard: [[{ text: "◀️ Назад в меню", callback_data: "nav|menu" }]],
@@ -551,6 +556,22 @@ export async function handleCallback(query, env) {
           env,
           { reply_markup: replyToThisKeyboard("ироничные, инженеры, добрые") }
         );
+        return;
+      }
+
+      if (field === "safety") {
+        if (!["standard", "soft", "off"].includes(value)) {
+          await answerCallback(query.id, "Неизвестный режим цензуры", env, true);
+          return;
+        }
+        const next = await patchSettings(chatId, { safetyMode: value }, env);
+        await editMessage(
+          chatId, query.message.message_id,
+          safetyText(next),
+          env,
+          safetyKeyboard(value)
+        );
+        await answerCallback(query.id, `Цензура: ${value}`, env);
         return;
       }
 
